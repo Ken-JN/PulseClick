@@ -24,6 +24,7 @@ from win32_input import (
     key_up,
     mouse_down,
     mouse_up,
+    move_cursor_human,
     normalize_key_name,
     poll_pressed_keys,
     press_key,
@@ -195,6 +196,7 @@ class AutoClickerApp:
         self.max_delay_var = tk.StringVar(value="1200")
         self.hold_duration_var = tk.StringVar(value="0")
         self.jitter_var = tk.StringVar(value="0")
+        self.human_move_var = tk.BooleanVar(value=True)
         self.repeat_mode_var = tk.StringVar(value="infinite")
         self.repeat_count_var = tk.StringVar(value="50")
         self.cursor_var = tk.StringVar(value="Cursor: (0, 0)")
@@ -460,6 +462,18 @@ class AutoClickerApp:
         self._make_entry(timing_grid, self.jitter_var, width=15).grid(
             row=2, column=1, sticky="e", pady=4
         )
+
+        tk.Checkbutton(
+            timing_grid,
+            text="Natural Human Mouse Move",
+            variable=self.human_move_var,
+            bg=self.CARD,
+            fg=self.FG,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD,
+            activeforeground=self.FG,
+            font=("Segoe UI", 9),
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         tk.Frame(right, bg=self.BORDER, height=1).pack(fill="x", pady=8)
 
@@ -970,6 +984,7 @@ class AutoClickerApp:
             "max_delay_ms": self.max_delay_var.get(),
             "hold_duration_ms": self.hold_duration_var.get(),
             "jitter_px": self.jitter_var.get(),
+            "human_move": self.human_move_var.get(),
             "repeat_mode": self.repeat_mode_var.get(),
             "repeat_count": self.repeat_count_var.get(),
             "points": [asdict(p) for p in self.points],
@@ -997,6 +1012,7 @@ class AutoClickerApp:
             self.max_delay_var.set(str(data.get("max_delay_ms", "1200")))
             self.hold_duration_var.set(str(data.get("hold_duration_ms", "0")))
             self.jitter_var.set(str(data.get("jitter_px", "0")))
+            self.human_move_var.set(bool(data.get("human_move", True)))
             self.repeat_mode_var.set(data.get("repeat_mode", "infinite"))
             self.repeat_count_var.set(str(data.get("repeat_count", "50")))
             self.points = [ClickPoint(**p) for p in data.get("points", [])]
@@ -1086,6 +1102,7 @@ class AutoClickerApp:
             self._log("AutoClicker started.")
 
         default_btn = self.default_btn_var.get()
+        human_move = self.human_move_var.get()
         self.worker_thread = threading.Thread(
             target=self._click_loop,
             args=(
@@ -1099,6 +1116,7 @@ class AutoClickerApp:
                 jitter,
                 max_clicks,
                 default_btn,
+                human_move,
             ),
             daemon=True,
         )
@@ -1135,6 +1153,17 @@ class AutoClickerApp:
         cx, cy = get_cursor_pos()
         return cx + dx, cy + dy, default_btn, None, jitter > 0
 
+    def _move_before_action(
+        self, tx: int, ty: int, should_move: bool, human_move: bool
+    ) -> tuple[bool, int | None, int | None]:
+        """Move cursor to (tx, ty) naturally or instantly. Returns (ok, pass_x, pass_y)."""
+        if not should_move:
+            return True, None, None
+        if human_move:
+            ok = move_cursor_human(tx, ty, stop_event=self.stop_event)
+            return ok, None, None
+        return True, tx, ty
+
     def _click_loop(
         self,
         mode: str,
@@ -1147,15 +1176,19 @@ class AutoClickerApp:
         jitter: int,
         max_clicks: int | None,
         default_btn: str,
+        human_move: bool,
     ) -> None:
         try:
             if action == "hold":
                 tx, ty, btn, _pt, should_move = self._resolve_target(
                     mode, points, 0, jitter, default_btn
                 )
+                ok, px, py = self._move_before_action(tx, ty, should_move, human_move)
+                if not ok:
+                    return
                 with self._hold_lock:
                     self._held_button = btn
-                    mouse_down(tx if should_move else None, ty if should_move else None, btn)
+                    mouse_down(px, py, btn)
                 self.root.after(
                     0,
                     lambda x=tx, y=ty, b=btn: self._log(
@@ -1216,16 +1249,20 @@ class AutoClickerApp:
                 else:
                     hold_ms = compute_hold_ms(hold_lo, hold_hi)
 
+                ok, px, py = self._move_before_action(tx, ty, should_move, human_move)
+                if not ok:
+                    break
+
                 if hold_ms > 0:
                     with self._hold_lock:
                         self._held_button = btn
-                        mouse_down(tx if should_move else None, ty if should_move else None, btn)
+                        mouse_down(px, py, btn)
                     interrupted = self.stop_event.wait(hold_ms / 1000.0)
                     self._release_held_inputs()
                     if interrupted:
                         break
                 else:
-                    click_at(tx if should_move else None, ty if should_move else None, btn)
+                    click_at(px, py, btn)
 
                 delay_ms = compute_random_delay_ms(g_min, g_max, pt)
                 self.click_count += 1
@@ -1260,3 +1297,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# 'if, if, if', right? If my mum had balls, she would be my dad. So yeah, I mean, it's how it goes in racing. Sometimes it works out for you, sometimes it doesn't."

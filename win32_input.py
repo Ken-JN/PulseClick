@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import math
+import random
+import threading
+import time
 
 user32 = ctypes.windll.user32
 shcore = getattr(ctypes.windll, "shcore", None)
@@ -131,6 +135,97 @@ def get_cursor_pos() -> tuple[int, int]:
 def set_cursor_pos(x: int, y: int) -> None:
     """Move the cursor to (x, y) in screen pixels."""
     user32.SetCursorPos(int(x), int(y))
+
+
+def move_cursor_human(
+    x: int,
+    y: int,
+    duration_ms: int | None = None,
+    stop_event: threading.Event | None = None,
+) -> bool:
+    """Move the cursor smoothly to (x, y) along a curved human-like trajectory.
+
+    Uses a randomized cubic Bezier path with minimum-jerk easing and subtle
+    mid-flight micro-jitter. Returns False if interrupted by stop_event.
+    """
+    x0, y0 = get_cursor_pos()
+    dx = x - x0
+    dy = y - y0
+    dist = math.hypot(dx, dy)
+    if dist < 2:
+        set_cursor_pos(x, y)
+        return True
+
+    if duration_ms is None:
+        base_ms = 110.0 + min(dist * 0.28, 480.0)
+        duration_ms = int(base_ms * random.uniform(0.85, 1.18))
+    duration_s = max(0.05, duration_ms / 1000.0)
+
+    # Perpendicular unit vector for natural arc
+    nx, ny = -dy / dist, dx / dist
+    arc_mag = min(dist * random.uniform(0.06, 0.18), 75.0)
+    sign1 = random.choice((-1.0, 1.0))
+    sign2 = sign1 if random.random() < 0.7 else -sign1
+
+    t1 = random.uniform(0.22, 0.40)
+    t2 = random.uniform(0.60, 0.80)
+    cx1 = x0 + dx * t1 + nx * arc_mag * sign1
+    cy1 = y0 + dy * t1 + ny * arc_mag * sign1
+    cx2 = x0 + dx * t2 + nx * arc_mag * 0.5 * sign2
+    cy2 = y0 + dy * t2 + ny * arc_mag * 0.5 * sign2
+
+    step_s = 0.008  # ~125 Hz smooth motion
+    steps = max(8, int(duration_s / step_s))
+    start = time.perf_counter()
+
+    for i in range(1, steps + 1):
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+        t = i / steps
+        # Minimum-jerk easing: 10t^3 - 15t^4 + 6t^5
+        u = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+        inv = 1.0 - u
+
+        px = (
+            inv * inv * inv * x0
+            + 3.0 * inv * inv * u * cx1
+            + 3.0 * inv * u * u * cx2
+            + u * u * u * x
+        )
+        py = (
+            inv * inv * inv * y0
+            + 3.0 * inv * inv * u * cy1
+            + 3.0 * inv * u * u * cy2
+            + u * u * u * y
+        )
+
+        # Subtle micro-tremor that fades to zero at start and end
+        if 0.1 < t < 0.9:
+            tremor = math.sin(math.pi * t) * 1.2
+            px += random.uniform(-tremor, tremor)
+            py += random.uniform(-tremor, tremor)
+
+        set_cursor_pos(round(px), round(py))
+
+        target_time = start + (i * duration_s / steps)
+        remaining = target_time - time.perf_counter()
+        if remaining > 0:
+            if stop_event is not None:
+                if stop_event.wait(remaining):
+                    return False
+            else:
+                time.sleep(remaining)
+
+    set_cursor_pos(x, y)
+    if stop_event is not None and stop_event.is_set():
+        return False
+    # Brief natural settle before clicking
+    settle = random.uniform(0.012, 0.028)
+    if stop_event is not None:
+        return not stop_event.wait(settle)
+    time.sleep(settle)
+    return True
 
 
 def _send_mouse_flags(flags: int) -> None:
