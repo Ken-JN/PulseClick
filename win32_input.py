@@ -1,4 +1,4 @@
-"""Win32 API helpers for DPI-aware cursor reading, mouse clicking, and key polling."""
+"""Win32 API helpers for DPI-aware cursor reading, mouse/keyboard input, and key polling."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ VK_F8 = 0x77
 
 # SendInput constants
 INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -25,8 +26,51 @@ MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_ABSOLUTE = 0x8000
 
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
+
+# Common keyboard Virtual-Key mapping
+VK_CODES: dict[str, int] = {
+    "Backspace": 0x08,
+    "Tab": 0x09,
+    "Enter": 0x0D,
+    "Shift": 0x10,
+    "Ctrl": 0x11,
+    "Alt": 0x12,
+    "CapsLock": 0x14,
+    "Space": 0x20,
+    "PageUp": 0x21,
+    "PageDown": 0x22,
+    "End": 0x23,
+    "Home": 0x24,
+    "Left": 0x25,
+    "Up": 0x26,
+    "Right": 0x27,
+    "Down": 0x28,
+    "Insert": 0x2D,
+    "Delete": 0x2E,
+    "Win": 0x5B,
+    **{str(i): 0x30 + i for i in range(10)},
+    **{chr(c): c for c in range(ord("A"), ord("Z") + 1)},
+    **{f"F{i}": 0x6F + i for i in range(1, 13)},
+    ";": 0xBA,
+    "=": 0xBB,
+    ",": 0xBC,
+    "-": 0xBD,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
+    "[": 0xDB,
+    "\\": 0xDC,
+    "]": 0xDD,
+    "'": 0xDE,
+}
+VK_LOWER_MAP: dict[str, int] = {k.lower(): v for k, v in VK_CODES.items()}
+VK_TO_NAME: dict[int, str] = {v: k for k, v in VK_CODES.items()}
+EXTENDED_VKS: set[int] = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
 
 
 class POINT(ctypes.Structure):
@@ -44,8 +88,18 @@ class MOUSEINPUT(ctypes.Structure):
     ]
 
 
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT)]
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
 
 
 class INPUT(ctypes.Structure):
@@ -140,3 +194,64 @@ def click_at(x: int | None, y: int | None, button: str = "Left") -> None:
 def is_key_down(vk_code: int) -> bool:
     """Return True if the given virtual key is currently pressed."""
     return bool(user32.GetAsyncKeyState(vk_code) & 0x8000)
+
+
+def resolve_vk(key_name: str) -> int:
+    """Resolve a key name (e.g. 'Tab', 'Space', 'A') to a Win32 virtual-key code."""
+    vk = VK_LOWER_MAP.get(key_name.strip().lower())
+    if vk is None:
+        raise ValueError(f"Unsupported key name: {key_name!r}")
+    return vk
+
+
+def normalize_key_name(key_name: str) -> str:
+    """Return the canonical key name for a supported key."""
+    return VK_TO_NAME[resolve_vk(key_name)]
+
+
+def _send_key_vk(vk_code: int, key_up_flag: bool = False) -> None:
+    extra = ctypes.c_ulong(0)
+    flags = KEYEVENTF_EXTENDEDKEY if vk_code in EXTENDED_VKS else 0
+    if key_up_flag:
+        flags |= KEYEVENTF_KEYUP
+    scan = user32.MapVirtualKeyW(vk_code, 0)
+    inp = INPUT(
+        type=INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=KEYBDINPUT(
+                wVk=vk_code,
+                wScan=scan,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=ctypes.pointer(extra),
+            )
+        ),
+    )
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def key_down(key_name: str) -> None:
+    """Press and hold a keyboard key."""
+    _send_key_vk(resolve_vk(key_name), key_up_flag=False)
+
+
+def key_up(key_name: str) -> None:
+    """Release a previously pressed keyboard key."""
+    _send_key_vk(resolve_vk(key_name), key_up_flag=True)
+
+
+def press_key(key_name: str) -> None:
+    """Tap (press and release) a keyboard key."""
+    vk = resolve_vk(key_name)
+    _send_key_vk(vk, key_up_flag=False)
+    _send_key_vk(vk, key_up_flag=True)
+
+
+def poll_pressed_keys(exclude_vks: set[int] | None = None) -> dict[int, str]:
+    """Return {vk_code: key_name} for all currently pressed tracked keys."""
+    excluded = exclude_vks or set()
+    pressed: dict[int, str] = {}
+    for vk, name in VK_TO_NAME.items():
+        if vk not in excluded and is_key_down(vk):
+            pressed[vk] = name
+    return pressed
