@@ -13,10 +13,14 @@ user32 = ctypes.windll.user32
 shcore = getattr(ctypes.windll, "shcore", None)
 
 # Virtual-Key codes
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 VK_ESCAPE = 0x1B
 VK_F6 = 0x75
 VK_F7 = 0x76
 VK_F8 = 0x77
+VK_F9 = 0x78
 
 # SendInput constants
 INPUT_MOUSE = 0
@@ -270,20 +274,49 @@ def mouse_up(button: str = "Left") -> None:
     _send_mouse_flags(up_flag)
 
 
-def click_at(x: int | None, y: int | None, button: str = "Left") -> None:
+def click_at(
+    x: int | None,
+    y: int | None,
+    button: str = "Left",
+    tap_ms: int = 0,
+    stop_event: threading.Event | None = None,
+) -> None:
     """Perform a mouse click at (x, y), or at current cursor if x/y is None.
 
-    Supported buttons: 'Left', 'Right', 'Middle', 'Double Left'.
+    When tap_ms > 0, holds the button down for tap_ms milliseconds before releasing
+    to mimic realistic human finger contact time.
     """
     if x is not None and y is not None:
         set_cursor_pos(x, y)
 
     down_flag, up_flag = _button_flags(button)
     _send_mouse_flags(down_flag)
-    _send_mouse_flags(up_flag)
-    if button.lower() == "double left":
-        _send_mouse_flags(down_flag)
+    try:
+        if tap_ms > 0:
+            if stop_event is not None:
+                stop_event.wait(tap_ms / 1000.0)
+            else:
+                time.sleep(tap_ms / 1000.0)
+    finally:
         _send_mouse_flags(up_flag)
+
+    if button.lower() == "double left":
+        if tap_ms > 0:
+            gap_s = random.uniform(0.045, 0.085)
+            if stop_event is not None and stop_event.wait(gap_s):
+                return
+            elif stop_event is None:
+                time.sleep(gap_s)
+        _send_mouse_flags(down_flag)
+        try:
+            if tap_ms > 0:
+                second_s = random.uniform(0.040, 0.080)
+                if stop_event is not None:
+                    stop_event.wait(second_s)
+                else:
+                    time.sleep(second_s)
+        finally:
+            _send_mouse_flags(up_flag)
 
 
 def is_key_down(vk_code: int) -> bool:
@@ -335,11 +368,44 @@ def key_up(key_name: str) -> None:
     _send_key_vk(resolve_vk(key_name), key_up_flag=True)
 
 
-def press_key(key_name: str) -> None:
-    """Tap (press and release) a keyboard key."""
+def press_key(
+    key_name: str,
+    tap_ms: int = 0,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Tap (press and release) a keyboard key with optional realistic hold time."""
     vk = resolve_vk(key_name)
     _send_key_vk(vk, key_up_flag=False)
-    _send_key_vk(vk, key_up_flag=True)
+    try:
+        if tap_ms > 0:
+            if stop_event is not None:
+                stop_event.wait(tap_ms / 1000.0)
+            else:
+                time.sleep(tap_ms / 1000.0)
+    finally:
+        _send_key_vk(vk, key_up_flag=True)
+
+
+def get_foreground_hwnd() -> int:
+    """Return the HWND of the currently focused foreground window."""
+    return int(user32.GetForegroundWindow())
+
+
+def is_window_minimized(hwnd: int) -> bool:
+    """Return True if the given window handle is minimized (iconic)."""
+    return bool(hwnd and user32.IsIconic(hwnd))
+
+
+def get_window_title(hwnd: int) -> str:
+    """Return the title of the given window handle."""
+    if not hwnd:
+        return ""
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
 
 
 def poll_pressed_keys(exclude_vks: set[int] | None = None) -> dict[int, str]:

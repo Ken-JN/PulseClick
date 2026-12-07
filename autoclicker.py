@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import math
 import random
 import threading
 import time
@@ -16,10 +17,17 @@ from win32_input import (
     VK_F6,
     VK_F7,
     VK_F8,
+    VK_F9,
+    VK_LBUTTON,
+    VK_MBUTTON,
+    VK_RBUTTON,
     click_at,
     enable_dpi_awareness,
     get_cursor_pos,
+    get_foreground_hwnd,
+    get_window_title,
     is_key_down,
+    is_window_minimized,
     key_down,
     key_up,
     mouse_down,
@@ -140,6 +148,91 @@ def compute_hold_ms(lo: int, hi: int) -> int:
     return random.randint(max(0, lo), hi)
 
 
+class HumanBehaviorEngine:
+    """Models natural human motor variance, coordinate drift, fatigue, and micro-breaks."""
+
+    def __init__(self) -> None:
+        self.session_start = time.monotonic()
+        self.actions_since_break = 0
+        self.next_break_at = random.randint(25, 65)
+        self.rhythm_drift = 1.0
+        self.drift_x = 0.0
+        self.drift_y = 0.0
+
+    def fatigue_multiplier(self) -> float:
+        """Gradually slows tempo over long sessions using an asymptotic fatigue curve."""
+        elapsed_min = (time.monotonic() - self.session_start) / 60.0
+        return 1.0 + 0.22 * (1.0 - math.exp(-elapsed_min / 45.0))
+
+    def next_delay_ms(
+        self,
+        global_min: int,
+        global_max: int,
+        point: ClickPoint | None,
+        human_realism: bool,
+    ) -> int:
+        if point is not None and point.min_ms is not None and point.max_ms is not None:
+            lo, hi = point.min_ms, point.max_ms
+        else:
+            lo, hi = global_min, global_max
+        if lo > hi:
+            lo, hi = hi, lo
+        lo = max(10, lo)
+        hi = max(lo, hi)
+
+        if not human_realism:
+            return random.randint(lo, hi)
+
+        # Autocorrelated rhythm drift (human tempo ebbs and flows naturally)
+        self.rhythm_drift = max(
+            0.82,
+            min(1.25, self.rhythm_drift * 0.85 + 0.15 * random.gauss(1.0, 0.08)),
+        )
+        if lo == hi:
+            base = random.gauss(lo, max(4.0, lo * 0.06))
+        else:
+            mid = lo + (hi - lo) * 0.48
+            sigma = (hi - lo) / 4.2
+            base = max(lo * 0.85, min(hi * 1.15, random.gauss(mid, sigma)))
+
+        return max(15, int(round(base * self.fatigue_multiplier() * self.rhythm_drift)))
+
+    def tap_duration_ms(self, human_realism: bool, is_key: bool = False) -> int:
+        """Return realistic finger contact time in ms for a normal tap."""
+        if not human_realism:
+            return 0
+        if is_key:
+            return int(max(35, min(140, random.gauss(78, 18))))
+        return int(max(35, min(130, random.gauss(72, 16))))
+
+    def coordinate_offset(self, jitter: int, human_realism: bool) -> tuple[int, int]:
+        """Return (dx, dy) pixel offset avoiding single-pixel repetition."""
+        if not human_realism:
+            if jitter <= 0:
+                return 0, 0
+            return random.randint(-jitter, jitter), random.randint(-jitter, jitter)
+
+        # Subtle hand drift + Gaussian scatter (even when jitter is 0)
+        self.drift_x = max(-2.5, min(2.5, self.drift_x * 0.90 + random.gauss(0.0, 0.45)))
+        self.drift_y = max(-2.5, min(2.5, self.drift_y * 0.90 + random.gauss(0.0, 0.45)))
+        sigma = max(1.35, jitter / 2.0)
+        cap = max(3, jitter + 2) if jitter == 0 else jitter
+        dx = int(round(max(-cap, min(cap, self.drift_x + random.gauss(0.0, sigma)))))
+        dy = int(round(max(-cap, min(cap, self.drift_y + random.gauss(0.0, sigma)))))
+        return dx, dy
+
+    def maybe_micro_break_s(self, human_realism: bool) -> float:
+        """Periodically insert a short human pause every ~25-65 actions."""
+        if not human_realism:
+            return 0.0
+        self.actions_since_break += 1
+        if self.actions_since_break >= self.next_break_at:
+            self.actions_since_break = 0
+            self.next_break_at = random.randint(25, 65)
+            return random.uniform(1.0, 3.0) * self.fatigue_multiplier()
+        return 0.0
+
+
 class AutoClickerApp:
     """Tkinter GUI for recording mouse & keyboard sequences with randomized timing."""
 
@@ -177,6 +270,7 @@ class AutoClickerApp:
         self.points: list[ClickPoint] = []
         self.running = False
         self.recording_keys = False
+        self.recording_clicks = False
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.hotkey_stop_event = threading.Event()
@@ -196,12 +290,15 @@ class AutoClickerApp:
         self.max_delay_var = tk.StringVar(value="1200")
         self.hold_duration_var = tk.StringVar(value="0")
         self.jitter_var = tk.StringVar(value="0")
+        self.enable_jitter_var = tk.BooleanVar(value=False)
         self.human_move_var = tk.BooleanVar(value=True)
+        self.human_realism_var = tk.BooleanVar(value=True)
+        self.focus_guard_var = tk.BooleanVar(value=True)
         self.repeat_mode_var = tk.StringVar(value="infinite")
         self.repeat_count_var = tk.StringVar(value="50")
         self.cursor_var = tk.StringVar(value="Cursor: (0, 0)")
         self.status_var = tk.StringVar(
-            value="Ready  •  F7: Record Mouse   F8: Record Keys   F6: Start/Stop"
+            value="Ready  •  F7: Pos   F8: Keys   F9: Clicks   F6: Start/Stop"
         )
 
         self._configure_styles()
@@ -309,7 +406,7 @@ class AutoClickerApp:
         ).pack(side="left")
         tk.Label(
             top_left,
-            text="F7: Mouse  •  F8: Keys  •  Double-click to edit",
+            text="F7: Pos  •  F8: Keys  •  F9: Clicks",
             font=("Segoe UI", 8),
             bg=self.CARD,
             fg=self.MUTED,
@@ -318,14 +415,18 @@ class AutoClickerApp:
         rec_bar = tk.Frame(left, bg=self.CARD)
         rec_bar.pack(fill="x", pady=(0, 10))
         self._make_btn(
-            rec_bar, "● Rec Mouse (3s)", self.record_with_countdown, self.ACCENT
-        ).pack(side="left", padx=(0, 6))
+            rec_bar, "● Pos (3s)", self.record_with_countdown, self.ACCENT
+        ).pack(side="left", padx=(0, 5))
+        self.rec_clicks_btn = self._make_btn(
+            rec_bar, "● Rec Clicks (F9)", self.toggle_click_recording, self.BTN_SEC
+        )
+        self.rec_clicks_btn.pack(side="left", padx=(0, 5))
         self.rec_keys_btn = self._make_btn(
             rec_bar, "● Rec Keys (F8)", self.toggle_key_recording, self.BTN_SEC
         )
-        self.rec_keys_btn.pack(side="left", padx=(0, 10))
+        self.rec_keys_btn.pack(side="left", padx=(0, 8))
         self._make_btn(rec_bar, "+ Mouse", self.add_manual_point, self.BTN_SEC).pack(
-            side="left", padx=(0, 6)
+            side="left", padx=(0, 5)
         )
         self._make_btn(rec_bar, "+ Key", self.add_manual_key, self.BTN_SEC).pack(
             side="left"
@@ -437,17 +538,14 @@ class AutoClickerApp:
         ).pack(anchor="w", pady=(0, 6))
 
         timing_grid = tk.Frame(right, bg=self.CARD)
-        timing_grid.pack(fill="x", pady=(0, 8))
+        timing_grid.pack(fill="x", pady=(0, 4))
         timing_grid.columnconfigure(1, weight=1)
 
-        tk.Label(timing_grid, text="Delay Min / Max", bg=self.CARD, fg=self.FG).grid(
-            row=0, column=0, sticky="w", pady=4
+        self.delay_lbl = tk.Label(timing_grid, text="Delay (ms)", bg=self.CARD, fg=self.FG)
+        self.delay_lbl.grid(row=0, column=0, sticky="w", pady=4)
+        self._make_entry(timing_grid, self.min_delay_var, width=15).grid(
+            row=0, column=1, sticky="e", pady=4
         )
-        delay_pair = tk.Frame(timing_grid, bg=self.CARD)
-        delay_pair.grid(row=0, column=1, sticky="e", pady=4)
-        self._make_entry(delay_pair, self.min_delay_var, width=6).pack(side="left")
-        tk.Label(delay_pair, text=" – ", bg=self.CARD, fg=self.MUTED).pack(side="left")
-        self._make_entry(delay_pair, self.max_delay_var, width=6).pack(side="left")
 
         tk.Label(timing_grid, text="Hold (0 = tap)", bg=self.CARD, fg=self.FG).grid(
             row=1, column=0, sticky="w", pady=4
@@ -456,15 +554,38 @@ class AutoClickerApp:
             row=1, column=1, sticky="e", pady=4
         )
 
-        tk.Label(timing_grid, text="Jitter (± px)", bg=self.CARD, fg=self.FG).grid(
-            row=2, column=0, sticky="w", pady=4
+        tk.Checkbutton(
+            right,
+            text="Enable Jitter & Humanization",
+            variable=self.enable_jitter_var,
+            command=self._toggle_advanced_panel,
+            bg=self.CARD,
+            fg="#60a5fa",
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD,
+            activeforeground="#60a5fa",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(4, 2))
+
+        self.advanced_frame = tk.Frame(right, bg=self.CARD)
+        self.advanced_frame.columnconfigure(1, weight=1)
+
+        tk.Label(self.advanced_frame, text="Delay Max (ms)", bg=self.CARD, fg=self.FG).grid(
+            row=0, column=0, sticky="w", pady=3
         )
-        self._make_entry(timing_grid, self.jitter_var, width=15).grid(
-            row=2, column=1, sticky="e", pady=4
+        self._make_entry(self.advanced_frame, self.max_delay_var, width=15).grid(
+            row=0, column=1, sticky="e", pady=3
+        )
+
+        tk.Label(self.advanced_frame, text="Pixel Jitter (± px)", bg=self.CARD, fg=self.FG).grid(
+            row=1, column=0, sticky="w", pady=3
+        )
+        self._make_entry(self.advanced_frame, self.jitter_var, width=15).grid(
+            row=1, column=1, sticky="e", pady=3
         )
 
         tk.Checkbutton(
-            timing_grid,
+            self.advanced_frame,
             text="Natural Human Mouse Move",
             variable=self.human_move_var,
             bg=self.CARD,
@@ -473,9 +594,35 @@ class AutoClickerApp:
             activebackground=self.CARD,
             activeforeground=self.FG,
             font=("Segoe UI", 9),
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
-        tk.Frame(right, bg=self.BORDER, height=1).pack(fill="x", pady=8)
+        tk.Checkbutton(
+            self.advanced_frame,
+            text="Human Realism (Tap, Fatigue, Breaks)",
+            variable=self.human_realism_var,
+            bg=self.CARD,
+            fg=self.FG,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD,
+            activeforeground=self.FG,
+            font=("Segoe UI", 9),
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        tk.Checkbutton(
+            self.advanced_frame,
+            text="Pause When Window Unfocused",
+            variable=self.focus_guard_var,
+            bg=self.CARD,
+            fg=self.FG,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD,
+            activeforeground=self.FG,
+            font=("Segoe UI", 9),
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        self.adv_sep = tk.Frame(right, bg=self.BORDER, height=1)
+        self.adv_sep.pack(fill="x", pady=8)
+        self._toggle_advanced_panel()
 
         # Section 3: Repeat
         rep_grid = tk.Frame(right, bg=self.CARD)
@@ -600,6 +747,15 @@ class AutoClickerApp:
         self.repeat_mode_var.set(self.REPEAT_LABELS[self.repeat_label_var.get()])
         self._sync_repeat_entry_state()
 
+    def _toggle_advanced_panel(self) -> None:
+        if self.enable_jitter_var.get():
+            self.delay_lbl.configure(text="Delay Min (ms)")
+            self.advanced_frame.pack(fill="x", pady=(2, 4), before=self.adv_sep)
+        else:
+            self.delay_lbl.configure(text="Delay (ms)")
+            self.advanced_frame.pack_forget()
+        self._refresh_tree()
+
     def _sync_repeat_entry_state(self) -> None:
         state = "normal" if self.repeat_mode_var.get() == "count" else "disabled"
         self.repeat_entry.configure(state=state)
@@ -637,7 +793,7 @@ class AutoClickerApp:
     def _get_global_range(self) -> tuple[int, int]:
         try:
             lo = int(self.min_delay_var.get())
-            hi = int(self.max_delay_var.get())
+            hi = int(self.max_delay_var.get()) if self.enable_jitter_var.get() else lo
         except ValueError:
             return 500, 1200
         if lo > hi:
@@ -681,19 +837,37 @@ class AutoClickerApp:
         self.cursor_var.set(f"Cursor: ({x}, {y})")
         self.root.after(80, self._start_cursor_tracker)
 
+    def _is_point_in_rec_clicks_btn(self, x: int, y: int) -> bool:
+        try:
+            bx = self.rec_clicks_btn.winfo_rootx()
+            by = self.rec_clicks_btn.winfo_rooty()
+            bw = self.rec_clicks_btn.winfo_width()
+            bh = self.rec_clicks_btn.winfo_height()
+            return bx <= x <= bx + bw and by <= y <= by + bh
+        except Exception:
+            return False
+
     def _start_hotkey_listener(self) -> None:
         def poll() -> None:
             prev_f6 = False
             prev_f7 = False
             prev_f8 = False
+            prev_f9 = False
             prev_esc = False
             down_times: dict[int, tuple[str, float]] = {}
-            excluded = {VK_F6, VK_F7, VK_F8, VK_ESCAPE}
+            mouse_down_info: dict[str, tuple[int, int, float]] = {}
+            excluded = {VK_F6, VK_F7, VK_F8, VK_F9, VK_ESCAPE}
+            mouse_btns = (
+                (VK_LBUTTON, "Left"),
+                (VK_RBUTTON, "Right"),
+                (VK_MBUTTON, "Middle"),
+            )
 
             while not self.hotkey_stop_event.is_set():
                 f6 = is_key_down(VK_F6)
                 f7 = is_key_down(VK_F7)
                 f8 = is_key_down(VK_F8)
+                f9 = is_key_down(VK_F9)
                 esc = is_key_down(VK_ESCAPE)
 
                 if f6 and not prev_f6:
@@ -702,11 +876,15 @@ class AutoClickerApp:
                     self.root.after(0, self.record_current_position)
                 if f8 and not prev_f8:
                     self.root.after(0, self.toggle_key_recording)
+                if f9 and not prev_f9:
+                    self.root.after(0, self.toggle_click_recording)
                 if esc and not prev_esc:
                     if self.running:
                         self.root.after(0, self.stop_clicking)
                     elif self.recording_keys:
                         self.root.after(0, self.stop_key_recording)
+                    elif self.recording_clicks:
+                        self.root.after(0, self.stop_click_recording)
 
                 if self.recording_keys and not self.running:
                     now = time.monotonic()
@@ -725,10 +903,67 @@ class AutoClickerApp:
                 else:
                     down_times.clear()
 
-                prev_f6, prev_f7, prev_f8, prev_esc = f6, f7, f8, esc
-                time.sleep(0.02 if self.recording_keys else 0.04)
+                if self.recording_clicks and not self.running:
+                    now = time.monotonic()
+                    for vk, btn_name in mouse_btns:
+                        down = is_key_down(vk)
+                        if down and btn_name not in mouse_down_info:
+                            mx, my = get_cursor_pos()
+                            if not self._is_point_in_rec_clicks_btn(mx, my):
+                                mouse_down_info[btn_name] = (mx, my, now)
+                        elif not down and btn_name in mouse_down_info:
+                            mx, my, t0 = mouse_down_info.pop(btn_name)
+                            held_ms = int((now - t0) * 1000)
+                            self.root.after(
+                                0,
+                                lambda x=mx, y=my, b=btn_name, h=held_ms: self.record_mouse_click_action(
+                                    x, y, b, h
+                                ),
+                            )
+                else:
+                    mouse_down_info.clear()
+
+                prev_f6, prev_f7, prev_f8, prev_f9, prev_esc = f6, f7, f8, f9, esc
+                time.sleep(0.02 if (self.recording_keys or self.recording_clicks) else 0.04)
 
         threading.Thread(target=poll, daemon=True).start()
+
+    def toggle_click_recording(self) -> None:
+        if self.running:
+            return
+        if self.recording_clicks:
+            self.stop_click_recording()
+        else:
+            if self.recording_keys:
+                self.stop_key_recording()
+            self.recording_clicks = True
+            self.rec_clicks_btn.configure(text="■ Stop Clicks (F9)", bg=self.DANGER)
+            self.status_var.set("Recording mouse clicks... Click anywhere (hold >=250ms = hold). F9/ESC to stop")
+            self._log("Mouse click recording started (press F9 or ESC to stop).")
+
+    def stop_click_recording(self) -> None:
+        if not self.recording_clicks:
+            return
+        self.recording_clicks = False
+        self.rec_clicks_btn.configure(text="● Rec Clicks (F9)", bg=self.BTN_SEC)
+        self.status_var.set(f"Mouse click recording stopped ({len(self.points)} steps total)")
+        self._log("Mouse click recording stopped.")
+
+    def record_mouse_click_action(self, x: int, y: int, button: str, held_ms: int) -> None:
+        hold_val = held_ms if held_ms >= 250 else None
+        pt = ClickPoint(
+            x=x,
+            y=y,
+            button=button,
+            kind="mouse",
+            hold_min_ms=hold_val,
+            hold_max_ms=hold_val,
+        )
+        self.points.append(pt)
+        self._refresh_tree()
+        kind_desc = f"hold {hold_val} ms" if hold_val else "click"
+        self.status_var.set(f"Recorded #{len(self.points)}: [{button}] at ({x}, {y}) ({kind_desc})")
+        self._log(f"Recorded #{len(self.points)} [{button}] at ({x}, {y}) ({kind_desc})")
 
     def toggle_key_recording(self) -> None:
         if self.running:
@@ -736,6 +971,8 @@ class AutoClickerApp:
         if self.recording_keys:
             self.stop_key_recording()
         else:
+            if self.recording_clicks:
+                self.stop_click_recording()
             self.recording_keys = True
             self.rec_keys_btn.configure(text="■ Stop Keys (F8)", bg=self.DANGER)
             self.status_var.set("Recording keys... Press any keys (hold >=250ms = key hold). F8/ESC to stop")
@@ -984,7 +1221,10 @@ class AutoClickerApp:
             "max_delay_ms": self.max_delay_var.get(),
             "hold_duration_ms": self.hold_duration_var.get(),
             "jitter_px": self.jitter_var.get(),
+            "enable_jitter": self.enable_jitter_var.get(),
             "human_move": self.human_move_var.get(),
+            "human_realism": self.human_realism_var.get(),
+            "focus_guard": self.focus_guard_var.get(),
             "repeat_mode": self.repeat_mode_var.get(),
             "repeat_count": self.repeat_count_var.get(),
             "points": [asdict(p) for p in self.points],
@@ -1012,7 +1252,11 @@ class AutoClickerApp:
             self.max_delay_var.set(str(data.get("max_delay_ms", "1200")))
             self.hold_duration_var.set(str(data.get("hold_duration_ms", "0")))
             self.jitter_var.set(str(data.get("jitter_px", "0")))
+            self.enable_jitter_var.set(bool(data.get("enable_jitter", False)))
             self.human_move_var.set(bool(data.get("human_move", True)))
+            self.human_realism_var.set(bool(data.get("human_realism", True)))
+            self.focus_guard_var.set(bool(data.get("focus_guard", True)))
+            self._toggle_advanced_panel()
             self.repeat_mode_var.set(data.get("repeat_mode", "infinite"))
             self.repeat_count_var.set(str(data.get("repeat_count", "50")))
             self.points = [ClickPoint(**p) for p in data.get("points", [])]
@@ -1057,10 +1301,11 @@ class AutoClickerApp:
     def start_clicking(self) -> None:
         if self.running:
             return
+        enable_jitter = self.enable_jitter_var.get()
         try:
             g_min = int(self.min_delay_var.get())
-            g_max = int(self.max_delay_var.get())
-            jitter = max(0, int(self.jitter_var.get()))
+            g_max = int(self.max_delay_var.get()) if enable_jitter else g_min
+            jitter = max(0, int(self.jitter_var.get())) if enable_jitter else 0
             hold_lo, hold_hi = parse_hold_spec(self.hold_duration_var.get())
             max_clicks = (
                 None
@@ -1090,6 +1335,8 @@ class AutoClickerApp:
 
         if self.recording_keys:
             self.stop_key_recording()
+        if self.recording_clicks:
+            self.stop_click_recording()
         self.running = True
         self.stop_event.clear()
         self.click_count = 0
@@ -1102,7 +1349,13 @@ class AutoClickerApp:
             self._log("AutoClicker started.")
 
         default_btn = self.default_btn_var.get()
-        human_move = self.human_move_var.get()
+        human_move = enable_jitter and self.human_move_var.get()
+        human_realism = enable_jitter and self.human_realism_var.get()
+        focus_guard = enable_jitter and self.focus_guard_var.get()
+        own_title = self.root.title()
+        fg = get_foreground_hwnd()
+        target_hwnd = fg if (fg and get_window_title(fg) != own_title) else None
+
         self.worker_thread = threading.Thread(
             target=self._click_loop,
             args=(
@@ -1117,6 +1370,10 @@ class AutoClickerApp:
                 max_clicks,
                 default_btn,
                 human_move,
+                human_realism,
+                focus_guard,
+                target_hwnd,
+                own_title,
             ),
             daemon=True,
         )
@@ -1136,6 +1393,51 @@ class AutoClickerApp:
             self.status_var.set(f"Stopped after {self.click_count} clicks")
             self._log(f"AutoClicker stopped (total clicks: {self.click_count}).")
 
+    def _wait_for_target_focus(
+        self,
+        focus_guard: bool,
+        target_hwnd: int | None,
+        own_title: str,
+    ) -> tuple[bool, int | None]:
+        """Pause while target window is unfocused or minimized. Returns (ok, target_hwnd)."""
+        if not focus_guard:
+            return True, target_hwnd
+
+        logged_wait = False
+        while not self.stop_event.is_set():
+            fg = get_foreground_hwnd()
+            if target_hwnd is None:
+                if fg and get_window_title(fg) != own_title and not is_window_minimized(fg):
+                    target_hwnd = fg
+                    if logged_wait:
+                        self.root.after(
+                            0, lambda: self._log("Target window focused — resuming.")
+                        )
+                    return True, target_hwnd
+                if not logged_wait:
+                    logged_wait = True
+                    self.root.after(
+                        0,
+                        lambda: self._log("Waiting for target window focus..."),
+                    )
+            else:
+                if fg == target_hwnd and not is_window_minimized(target_hwnd):
+                    if logged_wait:
+                        self.root.after(
+                            0, lambda: self._log("Target window refocused — resuming.")
+                        )
+                    return True, target_hwnd
+                if not logged_wait:
+                    logged_wait = True
+                    self.root.after(
+                        0,
+                        lambda: self._log("Paused — target window unfocused or minimized."),
+                    )
+
+            if self.stop_event.wait(0.25):
+                return False, target_hwnd
+        return False, target_hwnd
+
     def _resolve_target(
         self,
         mode: str,
@@ -1143,15 +1445,16 @@ class AutoClickerApp:
         idx: int,
         jitter: int,
         default_btn: str,
+        behavior: HumanBehaviorEngine,
+        human_realism: bool,
     ) -> tuple[int, int, str, ClickPoint | None, bool]:
         """Return (x, y, button, point_or_none, should_move)."""
-        dx = random.randint(-jitter, jitter) if jitter > 0 else 0
-        dy = random.randint(-jitter, jitter) if jitter > 0 else 0
+        dx, dy = behavior.coordinate_offset(jitter, human_realism)
         if mode == "sequence":
             pt = points[idx % len(points)]
             return pt.x + dx, pt.y + dy, pt.button, pt, True
         cx, cy = get_cursor_pos()
-        return cx + dx, cy + dy, default_btn, None, jitter > 0
+        return cx + dx, cy + dy, default_btn, None, (dx != 0 or dy != 0)
 
     def _move_before_action(
         self, tx: int, ty: int, should_move: bool, human_move: bool
@@ -1177,11 +1480,21 @@ class AutoClickerApp:
         max_clicks: int | None,
         default_btn: str,
         human_move: bool,
+        human_realism: bool,
+        focus_guard: bool,
+        target_hwnd: int | None,
+        own_title: str,
     ) -> None:
+        behavior = HumanBehaviorEngine()
         try:
             if action == "hold":
+                ok, target_hwnd = self._wait_for_target_focus(
+                    focus_guard, target_hwnd, own_title
+                )
+                if not ok:
+                    return
                 tx, ty, btn, _pt, should_move = self._resolve_target(
-                    mode, points, 0, jitter, default_btn
+                    mode, points, 0, jitter, default_btn, behavior, human_realism
                 )
                 ok, px, py = self._move_before_action(tx, ty, should_move, human_move)
                 if not ok:
@@ -1204,6 +1517,12 @@ class AutoClickerApp:
                     self.root.after(0, self.stop_clicking)
                     break
 
+                ok, target_hwnd = self._wait_for_target_focus(
+                    focus_guard, target_hwnd, own_title
+                )
+                if not ok:
+                    break
+
                 if mode == "sequence":
                     pt = points[idx % len(points)]
                     idx += 1
@@ -1220,9 +1539,10 @@ class AutoClickerApp:
                             if interrupted:
                                 break
                         else:
-                            press_key(pt.button)
+                            tap_ms = behavior.tap_duration_ms(human_realism, is_key=True)
+                            press_key(pt.button, tap_ms=tap_ms, stop_event=self.stop_event)
 
-                        delay_ms = compute_random_delay_ms(g_min, g_max, pt)
+                        delay_ms = behavior.next_delay_ms(g_min, g_max, pt, human_realism)
                         self.click_count += 1
                         count = self.click_count
                         hold_info = f" (held {hold_ms} ms)" if hold_ms > 0 else ""
@@ -1234,14 +1554,20 @@ class AutoClickerApp:
                         )
                         if self.stop_event.wait(delay_ms / 1000.0):
                             break
+                        brk = behavior.maybe_micro_break_s(human_realism)
+                        if brk > 0:
+                            self.root.after(
+                                0, lambda b=brk: self._log(f"Natural micro-break ({b:.1f}s)")
+                            )
+                            if self.stop_event.wait(brk):
+                                break
                         continue
 
-                    dx = random.randint(-jitter, jitter) if jitter > 0 else 0
-                    dy = random.randint(-jitter, jitter) if jitter > 0 else 0
+                    dx, dy = behavior.coordinate_offset(jitter, human_realism)
                     tx, ty, btn, should_move = pt.x + dx, pt.y + dy, pt.button, True
                 else:
                     tx, ty, btn, pt, should_move = self._resolve_target(
-                        mode, points, idx, jitter, default_btn
+                        mode, points, idx, jitter, default_btn, behavior, human_realism
                     )
 
                 if pt is not None and pt.hold_min_ms is not None and pt.hold_max_ms is not None:
@@ -1262,9 +1588,10 @@ class AutoClickerApp:
                     if interrupted:
                         break
                 else:
-                    click_at(px, py, btn)
+                    tap_ms = behavior.tap_duration_ms(human_realism, is_key=False)
+                    click_at(px, py, btn, tap_ms=tap_ms, stop_event=self.stop_event)
 
-                delay_ms = compute_random_delay_ms(g_min, g_max, pt)
+                delay_ms = behavior.next_delay_ms(g_min, g_max, pt, human_realism)
                 self.click_count += 1
                 count = self.click_count
                 hold_info = f" (held {hold_ms} ms)" if hold_ms > 0 else ""
@@ -1278,6 +1605,14 @@ class AutoClickerApp:
                 # Wait in small chunks so stop_event responds immediately
                 if self.stop_event.wait(delay_ms / 1000.0):
                     break
+
+                brk = behavior.maybe_micro_break_s(human_realism)
+                if brk > 0:
+                    self.root.after(
+                        0, lambda b=brk: self._log(f"Natural micro-break ({b:.1f}s)")
+                    )
+                    if self.stop_event.wait(brk):
+                        break
         finally:
             self._release_held_inputs()
 
@@ -1299,4 +1634,4 @@ if __name__ == "__main__":
     main()
 
 
-# 'if, if, if', right? If my mum had balls, she would be my dad. So yeah, I mean, it's how it goes in racing. Sometimes it works out for you, sometimes it doesn't."
+# 'if, if, if', right? If my i had balls, she would be my dad. So yeah, I mean, it's how it goes in coding. Sometimes it works out for you, sometimes it doesn't."
