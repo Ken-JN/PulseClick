@@ -53,4 +53,4 @@ PulseClick is provided strictly for legitimate personal productivity, accessibil
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Replace `<Your Name>` in `LICENSE` with your name or GitHub handle before publishing.
+Licensed under the [MIT License](LICENSE).
