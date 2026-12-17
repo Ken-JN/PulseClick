@@ -233,19 +233,58 @@ class HumanBehaviorEngine:
         return 0.0
 
 
+class _Tooltip:
+    """Lightweight hover tooltip for Tkinter widgets."""
+
+    def __init__(self, widget: tk.Widget, text: str) -> None:
+        self.widget = widget
+        self.text = text
+        self.tip_win: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _show(self, _event=None) -> None:
+        if self.tip_win is not None or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip_win = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            tw,
+            text=self.text,
+            bg="#0b0e14",
+            fg="#e2e8f0",
+            font=("Segoe UI", 8),
+            padx=8,
+            pady=4,
+            highlightbackground="#334155",
+            highlightthickness=1,
+        ).pack()
+
+    def _hide(self, _event=None) -> None:
+        if self.tip_win is not None:
+            self.tip_win.destroy()
+            self.tip_win = None
+
+
 class AutoClickerApp:
     """Tkinter GUI for recording mouse & keyboard sequences with randomized timing."""
 
-    BG = "#0f1117"
-    CARD = "#181b22"
-    INPUT_BG = "#11141a"
-    FG = "#f4f4f5"
-    MUTED = "#9ca3af"
+    BG = "#0b0e14"
+    CARD = "#141923"
+    CARD_ALT = "#1a2130"
+    INPUT_BG = "#0e131c"
+    FG = "#f1f5f9"
+    MUTED = "#94a3b8"
     ACCENT = "#3b82f6"
-    BTN_SEC = "#272c38"
+    BTN_SEC = "#1f2737"
     SUCCESS = "#10b981"
     DANGER = "#ef4444"
-    BORDER = "#262b36"
+    WARNING = "#f59e0b"
+    BORDER = "#263044"
 
     TARGET_LABELS = {
         "Sequence (Recorded)": "sequence",
@@ -263,8 +302,8 @@ class AutoClickerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("PulseClick — Mouse & Keyboard Automation")
-        self.root.geometry("860x700")
-        self.root.minsize(760, 620)
+        self.root.geometry("940x740")
+        self.root.minsize(840, 680)
         self.root.configure(bg=self.BG)
 
         self.points: list[ClickPoint] = []
@@ -275,6 +314,7 @@ class AutoClickerApp:
         self.worker_thread: threading.Thread | None = None
         self.hotkey_stop_event = threading.Event()
         self.click_count = 0
+        self._active_step_idx: int | None = None
         self._held_button: str | None = None
         self._held_key: str | None = None
         self._hold_lock = threading.Lock()
@@ -297,6 +337,7 @@ class AutoClickerApp:
         self.repeat_mode_var = tk.StringVar(value="infinite")
         self.repeat_count_var = tk.StringVar(value="50")
         self.cursor_var = tk.StringVar(value="Cursor: (0, 0)")
+        self.state_pill_var = tk.StringVar(value="IDLE")
         self.status_var = tk.StringVar(
             value="Ready  •  F7: Pos   F8: Keys   F9: Clicks   F6: Start/Stop"
         )
@@ -317,25 +358,60 @@ class AutoClickerApp:
             foreground=self.FG,
             fieldbackground=self.INPUT_BG,
             borderwidth=0,
+            relief="flat",
             rowheight=28,
             font=("Segoe UI", 9),
         )
         style.configure(
             "Treeview.Heading",
-            background="#222631",
+            background=self.CARD_ALT,
             foreground=self.MUTED,
             relief="flat",
-            padding=(0, 5),
+            borderwidth=0,
+            padding=(0, 6),
             font=("Segoe UI", 9, "bold"),
         )
-        style.map("Treeview", background=[("selected", "#2563eb")])
+        style.map(
+            "Treeview",
+            background=[("selected", "#2563eb")],
+            foreground=[("selected", "#ffffff")],
+        )
         style.configure(
             "TCombobox",
             fieldbackground=self.INPUT_BG,
             background=self.BTN_SEC,
             foreground=self.FG,
-            arrowcolor=self.FG,
+            arrowcolor=self.MUTED,
             borderwidth=0,
+            padding=4,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", self.INPUT_BG)],
+            foreground=[("readonly", self.FG)],
+            selectbackground=[("readonly", self.INPUT_BG)],
+            selectforeground=[("readonly", self.FG)],
+        )
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            background=self.BTN_SEC,
+            troughcolor=self.INPUT_BG,
+            borderwidth=0,
+            arrowcolor=self.MUTED,
+            relief="flat",
+        )
+        style.configure(
+            "Section.TLabelframe",
+            background=self.CARD,
+            bordercolor=self.BORDER,
+            borderwidth=1,
+            relief="solid",
+        )
+        style.configure(
+            "Section.TLabelframe.Label",
+            background=self.CARD,
+            foreground=self.MUTED,
+            font=("Segoe UI", 8, "bold"),
         )
 
     def _build_ui(self) -> None:
@@ -362,12 +438,26 @@ class AutoClickerApp:
 
         header_right = tk.Frame(header, bg=self.BG)
         header_right.pack(side="right")
-        self._make_btn(header_right, "Load", self.load_preset, self.BTN_SEC).pack(
-            side="left", padx=(0, 6)
+
+        self.state_pill = tk.Label(
+            header_right,
+            textvariable=self.state_pill_var,
+            font=("Consolas", 9, "bold"),
+            bg=self.BTN_SEC,
+            fg="#cbd5e1",
+            padx=12,
+            pady=5,
         )
-        self._make_btn(header_right, "Save", self.save_preset, self.BTN_SEC).pack(
-            side="left", padx=(0, 10)
-        )
+        self.state_pill.pack(side="left", padx=(0, 10))
+
+        load_btn = self._make_btn(header_right, "Load", self.load_preset, self.BTN_SEC)
+        load_btn.pack(side="left", padx=(0, 6))
+        _Tooltip(load_btn, "Load sequence & settings from JSON")
+
+        save_btn = self._make_btn(header_right, "Save", self.save_preset, self.BTN_SEC)
+        save_btn.pack(side="left", padx=(0, 10))
+        _Tooltip(save_btn, "Save current sequence & settings to JSON")
+
         tk.Label(
             header_right,
             textvariable=self.cursor_var,
@@ -407,65 +497,106 @@ class AutoClickerApp:
         tk.Label(
             top_left,
             text="F7: Pos  •  F8: Keys  •  F9: Clicks",
-            font=("Segoe UI", 8),
+            font=("Consolas", 8),
             bg=self.CARD,
             fg=self.MUTED,
         ).pack(side="right")
 
         rec_bar = tk.Frame(left, bg=self.CARD)
         rec_bar.pack(fill="x", pady=(0, 10))
-        self._make_btn(
-            rec_bar, "● Pos (3s)", self.record_with_countdown, self.ACCENT
-        ).pack(side="left", padx=(0, 5))
+
+        pos_btn = self._make_btn(rec_bar, "● Pos (3s)", self.record_with_countdown, self.ACCENT)
+        pos_btn.pack(side="left", padx=(0, 5))
+        _Tooltip(pos_btn, "Capture cursor position after a 3-second countdown (or press F7)")
+
         self.rec_clicks_btn = self._make_btn(
-            rec_bar, "● Rec Clicks (F9)", self.toggle_click_recording, self.BTN_SEC
+            rec_bar, "● Clicks (F9)", self.toggle_click_recording, self.BTN_SEC
         )
         self.rec_clicks_btn.pack(side="left", padx=(0, 5))
+        _Tooltip(self.rec_clicks_btn, "Record live mouse clicks & holds globally (F9)")
+
         self.rec_keys_btn = self._make_btn(
-            rec_bar, "● Rec Keys (F8)", self.toggle_key_recording, self.BTN_SEC
+            rec_bar, "● Keys (F8)", self.toggle_key_recording, self.BTN_SEC
         )
-        self.rec_keys_btn.pack(side="left", padx=(0, 8))
-        self._make_btn(rec_bar, "+ Mouse", self.add_manual_point, self.BTN_SEC).pack(
-            side="left", padx=(0, 5)
-        )
-        self._make_btn(rec_bar, "+ Key", self.add_manual_key, self.BTN_SEC).pack(
-            side="left"
-        )
+        self.rec_keys_btn.pack(side="left", padx=(0, 10))
+        _Tooltip(self.rec_keys_btn, "Record live keyboard taps & holds globally (F8)")
+
+        add_m_btn = self._make_btn(rec_bar, "+ Mouse", self.add_manual_point, self.BTN_SEC)
+        add_m_btn.pack(side="left", padx=(0, 5))
+        _Tooltip(add_m_btn, "Manually add X/Y mouse step")
+
+        add_k_btn = self._make_btn(rec_bar, "+ Key", self.add_manual_key, self.BTN_SEC)
+        add_k_btn.pack(side="left")
+        _Tooltip(add_k_btn, "Manually add keyboard step")
+
+        tree_wrap = tk.Frame(left, bg=self.INPUT_BG, highlightbackground=self.BORDER, highlightthickness=1)
+        tree_wrap.pack(fill="both", expand=True)
 
         cols = ("idx", "target", "action", "hold", "delay")
-        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
         self.tree.heading("idx", text="#")
         self.tree.heading("target", text="Target")
         self.tree.heading("action", text="Action")
         self.tree.heading("hold", text="Hold")
         self.tree.heading("delay", text="Delay")
 
-        self.tree.column("idx", width=34, anchor="center")
-        self.tree.column("target", width=95, anchor="center")
-        self.tree.column("action", width=95, anchor="center")
-        self.tree.column("hold", width=85, anchor="center")
-        self.tree.column("delay", width=110, anchor="center")
-        self.tree.pack(fill="both", expand=True)
+        self.tree.column("idx", width=36, anchor="center", stretch=False)
+        self.tree.column("target", width=110, anchor="center")
+        self.tree.column("action", width=105, anchor="center")
+        self.tree.column("hold", width=95, anchor="center")
+        self.tree.column("delay", width=120, anchor="center")
+
+        self.tree.tag_configure("odd", background="#0e131c", foreground=self.FG)
+        self.tree.tag_configure("even", background="#131926", foreground=self.FG)
+        self.tree.tag_configure("active_step", background="#1e3a5f", foreground="#93c5fd")
+
+        tree_scroll = ttk.Scrollbar(
+            tree_wrap, orient="vertical", command=self.tree.yview, style="Dark.Vertical.TScrollbar"
+        )
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        tree_scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<Double-1>", lambda _e: self.edit_selected_point())
         self.tree.bind("<Delete>", lambda _e: self.remove_selected_point())
 
+        self.empty_label = tk.Label(
+            tree_wrap,
+            text=(
+                "No sequence steps yet\n\n"
+                "• Press F7 (or ● Pos) to capture cursor position\n"
+                "• Press F9 (or ● Clicks) to record live mouse clicks\n"
+                "• Press F8 (or ● Keys) to record keyboard actions\n"
+                "• Or use + Mouse / + Key above"
+            ),
+            bg=self.INPUT_BG,
+            fg=self.MUTED,
+            font=("Segoe UI", 9),
+            justify="center",
+        )
+        self.empty_label.place(relx=0.5, rely=0.52, anchor="center")
+
         seq_footer = tk.Frame(left, bg=self.CARD, pady=8)
         seq_footer.pack(fill="x")
-        self._make_btn(seq_footer, "Edit", self.edit_selected_point, self.BTN_SEC).pack(
-            side="left", padx=(0, 6)
-        )
-        self._make_btn(seq_footer, "▲", lambda: self.move_selected(-1), self.BTN_SEC).pack(
-            side="left", padx=(0, 4)
-        )
-        self._make_btn(seq_footer, "▼", lambda: self.move_selected(1), self.BTN_SEC).pack(
-            side="left"
-        )
-        self._make_btn(seq_footer, "Clear All", self.clear_points, self.BTN_SEC).pack(
-            side="right", padx=(6, 0)
-        )
-        self._make_btn(seq_footer, "Delete", self.remove_selected_point, self.BTN_SEC).pack(
-            side="right"
-        )
+
+        edit_btn = self._make_btn(seq_footer, "✎ Edit", self.edit_selected_point, self.BTN_SEC)
+        edit_btn.pack(side="left", padx=(0, 6))
+        _Tooltip(edit_btn, "Edit selected step (or double-click row)")
+
+        up_btn = self._make_btn(seq_footer, "▲", lambda: self.move_selected(-1), self.BTN_SEC)
+        up_btn.pack(side="left", padx=(0, 4))
+        _Tooltip(up_btn, "Move selected step up")
+
+        dn_btn = self._make_btn(seq_footer, "▼", lambda: self.move_selected(1), self.BTN_SEC)
+        dn_btn.pack(side="left")
+        _Tooltip(dn_btn, "Move selected step down")
+
+        clr_btn = self._make_btn(seq_footer, "Clear All", self.clear_points, self.BTN_SEC)
+        clr_btn.pack(side="right", padx=(6, 0))
+        _Tooltip(clr_btn, "Remove all steps (asks confirmation)")
+
+        del_btn = self._make_btn(seq_footer, "✕ Delete", self.remove_selected_point, self.BTN_SEC)
+        del_btn.pack(side="right")
+        _Tooltip(del_btn, "Delete selected step (Del)")
 
         # Right column: Controls
         right = tk.Frame(
@@ -473,7 +604,7 @@ class AutoClickerApp:
             bg=self.CARD,
             padx=14,
             pady=12,
-            width=305,
+            width=335,
             highlightbackground=self.BORDER,
             highlightthickness=1,
         )
@@ -486,76 +617,114 @@ class AutoClickerApp:
             font=("Segoe UI", 11, "bold"),
             bg=self.CARD,
             fg=self.FG,
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 8))
 
-        # Section 1: Mode & Button
-        mode_grid = tk.Frame(right, bg=self.CARD)
-        mode_grid.pack(fill="x", pady=(0, 10))
-        mode_grid.columnconfigure(1, weight=1)
+        # Bottom-anchored CTA so expand/collapse never shifts Start button
+        cta_frame = tk.Frame(right, bg=self.CARD)
+        cta_frame.pack(side="bottom", fill="x", pady=(8, 0))
 
-        tk.Label(mode_grid, text="Target", bg=self.CARD, fg=self.MUTED).grid(
-            row=0, column=0, sticky="w", pady=4
+        self.start_btn = tk.Button(
+            cta_frame,
+            text="▶  Start (F6)",
+            command=self.toggle_clicking,
+            bg=self.SUCCESS,
+            fg="#052e16",
+            font=("Segoe UI", 11, "bold"),
+            relief="flat",
+            pady=10,
+            cursor="hand2",
+        )
+        self.start_btn.pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            cta_frame,
+            text="ESC = Emergency Stop",
+            font=("Consolas", 8, "bold"),
+            bg="#1f1720",
+            fg="#fca5a5",
+            pady=4,
+        ).pack(fill="x")
+
+        # Section 1: Target, Action & Repeat
+        mode_sec = ttk.LabelFrame(right, text=" TARGET & MODE ", style="Section.TLabelframe", padding=(10, 6))
+        mode_sec.pack(fill="x", pady=(0, 8))
+        mode_sec.columnconfigure(1, weight=1)
+
+        tk.Label(mode_sec, text="Target", bg=self.CARD, fg=self.MUTED).grid(
+            row=0, column=0, sticky="w", pady=3
         )
         target_cb = ttk.Combobox(
-            mode_grid,
+            mode_sec,
             textvariable=self.target_label_var,
             values=list(self.TARGET_LABELS.keys()),
             state="readonly",
-            width=19,
+            width=20,
         )
-        target_cb.grid(row=0, column=1, sticky="e", pady=4)
+        target_cb.grid(row=0, column=1, sticky="e", pady=3)
         target_cb.bind("<<ComboboxSelected>>", self._on_mode_dropdown_change)
 
-        tk.Label(mode_grid, text="Action", bg=self.CARD, fg=self.MUTED).grid(
-            row=1, column=0, sticky="w", pady=4
+        tk.Label(mode_sec, text="Action", bg=self.CARD, fg=self.MUTED).grid(
+            row=1, column=0, sticky="w", pady=3
         )
         action_cb = ttk.Combobox(
-            mode_grid,
+            mode_sec,
             textvariable=self.action_label_var,
             values=list(self.ACTION_LABELS.keys()),
             state="readonly",
-            width=19,
+            width=20,
         )
-        action_cb.grid(row=1, column=1, sticky="e", pady=4)
+        action_cb.grid(row=1, column=1, sticky="e", pady=3)
         action_cb.bind("<<ComboboxSelected>>", self._on_action_dropdown_change)
 
-        tk.Label(mode_grid, text="Button", bg=self.CARD, fg=self.MUTED).grid(
-            row=2, column=0, sticky="w", pady=4
+        tk.Label(mode_sec, text="Button", bg=self.CARD, fg=self.MUTED).grid(
+            row=2, column=0, sticky="w", pady=3
         )
         ttk.Combobox(
-            mode_grid,
+            mode_sec,
             textvariable=self.default_btn_var,
             values=("Left", "Right", "Middle", "Double Left"),
             state="readonly",
-            width=19,
-        ).grid(row=2, column=1, sticky="e", pady=4)
+            width=20,
+        ).grid(row=2, column=1, sticky="e", pady=3)
 
-        tk.Frame(right, bg=self.BORDER, height=1).pack(fill="x", pady=8)
+        tk.Label(mode_sec, text="Repeat", bg=self.CARD, fg=self.MUTED).grid(
+            row=3, column=0, sticky="w", pady=3
+        )
+        rep_right = tk.Frame(mode_sec, bg=self.CARD)
+        rep_right.grid(row=3, column=1, sticky="e", pady=3)
+        rep_cb = ttk.Combobox(
+            rep_right,
+            textvariable=self.repeat_label_var,
+            values=list(self.REPEAT_LABELS.keys()),
+            state="readonly",
+            width=12,
+        )
+        rep_cb.pack(side="left")
+        rep_cb.bind("<<ComboboxSelected>>", self._on_repeat_dropdown_change)
+        self.repeat_entry = self._make_entry(rep_right, self.repeat_count_var, width=5)
+        self.repeat_entry.pack(side="left", padx=(6, 0))
+        self._sync_repeat_entry_state()
 
-        # Section 2: Timing
-        tk.Label(
-            right, text="Timing (ms)", font=("Segoe UI", 9, "bold"), bg=self.CARD, fg=self.MUTED
-        ).pack(anchor="w", pady=(0, 6))
+        # Section 2: Timing & Humanization
+        timing_sec = ttk.LabelFrame(right, text=" TIMING & HUMANIZATION ", style="Section.TLabelframe", padding=(10, 6))
+        timing_sec.pack(fill="x", pady=(0, 6))
+        timing_sec.columnconfigure(1, weight=1)
 
-        timing_grid = tk.Frame(right, bg=self.CARD)
-        timing_grid.pack(fill="x", pady=(0, 4))
-        timing_grid.columnconfigure(1, weight=1)
-
-        self.delay_lbl = tk.Label(timing_grid, text="Delay (ms)", bg=self.CARD, fg=self.FG)
-        self.delay_lbl.grid(row=0, column=0, sticky="w", pady=4)
-        self._make_entry(timing_grid, self.min_delay_var, width=15).grid(
-            row=0, column=1, sticky="e", pady=4
+        self.delay_lbl = tk.Label(timing_sec, text="Delay (ms)", bg=self.CARD, fg=self.FG)
+        self.delay_lbl.grid(row=0, column=0, sticky="w", pady=3)
+        self._make_entry(timing_sec, self.min_delay_var, width=15).grid(
+            row=0, column=1, sticky="e", pady=3
         )
 
-        tk.Label(timing_grid, text="Hold (0 = tap)", bg=self.CARD, fg=self.FG).grid(
-            row=1, column=0, sticky="w", pady=4
+        tk.Label(timing_sec, text="Hold (0 = tap)", bg=self.CARD, fg=self.FG).grid(
+            row=1, column=0, sticky="w", pady=3
         )
-        self._make_entry(timing_grid, self.hold_duration_var, width=15).grid(
-            row=1, column=1, sticky="e", pady=4
+        self._make_entry(timing_sec, self.hold_duration_var, width=15).grid(
+            row=1, column=1, sticky="e", pady=3
         )
 
         tk.Checkbutton(
-            right,
+            timing_sec,
             text="Enable Jitter & Humanization",
             variable=self.enable_jitter_var,
             command=self._toggle_advanced_panel,
@@ -565,9 +734,9 @@ class AutoClickerApp:
             activebackground=self.CARD,
             activeforeground="#60a5fa",
             font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", pady=(4, 2))
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 2))
 
-        self.advanced_frame = tk.Frame(right, bg=self.CARD)
+        self.advanced_frame = tk.Frame(timing_sec, bg=self.CARD)
         self.advanced_frame.columnconfigure(1, weight=1)
 
         tk.Label(self.advanced_frame, text="Delay Max (ms)", bg=self.CARD, fg=self.FG).grid(
@@ -620,54 +789,7 @@ class AutoClickerApp:
             font=("Segoe UI", 9),
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
-        self.adv_sep = tk.Frame(right, bg=self.BORDER, height=1)
-        self.adv_sep.pack(fill="x", pady=8)
         self._toggle_advanced_panel()
-
-        # Section 3: Repeat
-        rep_grid = tk.Frame(right, bg=self.CARD)
-        rep_grid.pack(fill="x", pady=(0, 14))
-        rep_grid.columnconfigure(1, weight=1)
-
-        tk.Label(rep_grid, text="Repeat", bg=self.CARD, fg=self.MUTED).grid(
-            row=0, column=0, sticky="w", pady=4
-        )
-        rep_right = tk.Frame(rep_grid, bg=self.CARD)
-        rep_right.grid(row=0, column=1, sticky="e", pady=4)
-        rep_cb = ttk.Combobox(
-            rep_right,
-            textvariable=self.repeat_label_var,
-            values=list(self.REPEAT_LABELS.keys()),
-            state="readonly",
-            width=11,
-        )
-        rep_cb.pack(side="left")
-        rep_cb.bind("<<ComboboxSelected>>", self._on_repeat_dropdown_change)
-        self.repeat_entry = self._make_entry(rep_right, self.repeat_count_var, width=5)
-        self.repeat_entry.pack(side="left", padx=(6, 0))
-        self._sync_repeat_entry_state()
-
-        # Primary Start/Stop CTA
-        self.start_btn = tk.Button(
-            right,
-            text="▶  Start (F6)",
-            command=self.toggle_clicking,
-            bg=self.SUCCESS,
-            fg="#052e16",
-            font=("Segoe UI", 11, "bold"),
-            relief="flat",
-            pady=10,
-            cursor="hand2",
-        )
-        self.start_btn.pack(fill="x", pady=(6, 8))
-
-        tk.Label(
-            right,
-            text="Emergency Stop: Press ESC anytime",
-            font=("Segoe UI", 8),
-            bg=self.CARD,
-            fg=self.MUTED,
-        ).pack(anchor="center")
 
         # Activity log at bottom
         log_frame = tk.Frame(self.root, bg=self.BG, padx=18, pady=10)
@@ -697,7 +819,7 @@ class AutoClickerApp:
             log_frame,
             height=4,
             bg=self.INPUT_BG,
-            fg="#d4d4d8",
+            fg="#cbd5e1",
             font=("Consolas", 9),
             relief="flat",
             highlightbackground=self.BORDER,
@@ -709,7 +831,7 @@ class AutoClickerApp:
         tk.Label(
             self.root,
             textvariable=self.status_var,
-            bg="#090b0f",
+            bg="#07090d",
             fg=self.MUTED,
             anchor="w",
             padx=14,
@@ -747,18 +869,24 @@ class AutoClickerApp:
         self.repeat_mode_var.set(self.REPEAT_LABELS[self.repeat_label_var.get()])
         self._sync_repeat_entry_state()
 
+    def _set_state_pill(self, text: str, bg: str, fg: str) -> None:
+        self.state_pill_var.set(text)
+        self.state_pill.configure(bg=bg, fg=fg)
+
     def _toggle_advanced_panel(self) -> None:
         if self.enable_jitter_var.get():
             self.delay_lbl.configure(text="Delay Min (ms)")
-            self.advanced_frame.pack(fill="x", pady=(2, 4), before=self.adv_sep)
+            self.advanced_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         else:
             self.delay_lbl.configure(text="Delay (ms)")
-            self.advanced_frame.pack_forget()
+            self.advanced_frame.grid_forget()
         self._refresh_tree()
 
     def _sync_repeat_entry_state(self) -> None:
-        state = "normal" if self.repeat_mode_var.get() == "count" else "disabled"
-        self.repeat_entry.configure(state=state)
+        if self.repeat_mode_var.get() == "count":
+            self.repeat_entry.configure(state="normal", disabledbackground="#0b0e14")
+        else:
+            self.repeat_entry.configure(state="disabled", disabledbackground="#0b0e14", disabledforeground="#475569")
 
     def _clear_log(self) -> None:
         self.log_box.configure(state="normal")
@@ -813,9 +941,19 @@ class AutoClickerApp:
         for item in self.tree.get_children():
             self.tree.delete(item)
 
+        if not self.points:
+            self.empty_label.place(relx=0.5, rely=0.52, anchor="center")
+        else:
+            self.empty_label.place_forget()
+
         g_min, g_max = self._get_global_range()
         h_lo, h_hi = self._get_global_hold_range()
         for i, pt in enumerate(self.points, start=1):
+            row_idx = i - 1
+            if self._active_step_idx is not None and row_idx == self._active_step_idx:
+                tag = "active_step"
+            else:
+                tag = "odd" if row_idx % 2 == 0 else "even"
             self.tree.insert(
                 "",
                 "end",
@@ -826,11 +964,22 @@ class AutoClickerApp:
                     pt.hold_label(h_lo, h_hi),
                     pt.delay_label(g_min, g_max),
                 ),
+                tags=(tag,),
             )
 
         children = self.tree.get_children()
         if selected_idx is not None and 0 <= selected_idx < len(children):
             self.tree.selection_set(children[selected_idx])
+
+    def _highlight_active_step(self, step_idx: int | None) -> None:
+        self._active_step_idx = step_idx
+        children = self.tree.get_children()
+        for row_idx, item in enumerate(children):
+            if step_idx is not None and row_idx == step_idx:
+                self.tree.item(item, tags=("active_step",))
+                self.tree.see(item)
+            else:
+                self.tree.item(item, tags=("odd" if row_idx % 2 == 0 else "even",))
 
     def _start_cursor_tracker(self) -> None:
         x, y = get_cursor_pos()
@@ -938,6 +1087,7 @@ class AutoClickerApp:
                 self.stop_key_recording()
             self.recording_clicks = True
             self.rec_clicks_btn.configure(text="■ Stop Clicks (F9)", bg=self.DANGER)
+            self._set_state_pill("RECORDING CLICKS (F9)", "#7f1d1d", "#fca5a5")
             self.status_var.set("Recording mouse clicks... Click anywhere (hold >=250ms = hold). F9/ESC to stop")
             self._log("Mouse click recording started (press F9 or ESC to stop).")
 
@@ -945,7 +1095,8 @@ class AutoClickerApp:
         if not self.recording_clicks:
             return
         self.recording_clicks = False
-        self.rec_clicks_btn.configure(text="● Rec Clicks (F9)", bg=self.BTN_SEC)
+        self.rec_clicks_btn.configure(text="● Clicks (F9)", bg=self.BTN_SEC)
+        self._set_state_pill("IDLE", self.BTN_SEC, "#cbd5e1")
         self.status_var.set(f"Mouse click recording stopped ({len(self.points)} steps total)")
         self._log("Mouse click recording stopped.")
 
@@ -975,6 +1126,7 @@ class AutoClickerApp:
                 self.stop_click_recording()
             self.recording_keys = True
             self.rec_keys_btn.configure(text="■ Stop Keys (F8)", bg=self.DANGER)
+            self._set_state_pill("RECORDING KEYS (F8)", "#7f1d1d", "#fca5a5")
             self.status_var.set("Recording keys... Press any keys (hold >=250ms = key hold). F8/ESC to stop")
             self._log("Keyboard recording started (press F8 or ESC to stop).")
 
@@ -982,7 +1134,8 @@ class AutoClickerApp:
         if not self.recording_keys:
             return
         self.recording_keys = False
-        self.rec_keys_btn.configure(text="● Rec Keys (F8)", bg=self.BTN_SEC)
+        self.rec_keys_btn.configure(text="● Keys (F8)", bg=self.BTN_SEC)
+        self._set_state_pill("IDLE", self.BTN_SEC, "#cbd5e1")
         self.status_var.set(f"Keyboard recording stopped ({len(self.points)} steps total)")
         self._log("Keyboard recording stopped.")
 
@@ -1200,10 +1353,18 @@ class AutoClickerApp:
             self.tree.selection_set(children[new_idx])
 
     def clear_points(self) -> None:
-        if self.running:
+        if self.running or not self.points:
+            return
+        if not messagebox.askyesno(
+            "Clear Sequence",
+            f"Remove all {len(self.points)} recorded steps?",
+            parent=self.root,
+        ):
             return
         self.points.clear()
+        self._active_step_idx = None
         self._refresh_tree()
+        self.status_var.set("Sequence cleared")
 
     def save_preset(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1341,6 +1502,7 @@ class AutoClickerApp:
         self.stop_event.clear()
         self.click_count = 0
         self._update_start_button_label()
+        self._set_state_pill("RUNNING", "#064e3b", "#34d399")
         if action == "hold":
             self.status_var.set("Holding mouse button... Press F6 or ESC to release")
             self._log("Continuous hold started.")
@@ -1385,7 +1547,9 @@ class AutoClickerApp:
         self.stop_event.set()
         self.running = False
         self._release_held_inputs()
+        self._highlight_active_step(None)
         self._update_start_button_label()
+        self._set_state_pill("IDLE", self.BTN_SEC, "#cbd5e1")
         if self.action_var.get() == "hold":
             self.status_var.set("Released hold")
             self._log("Continuous hold released.")
@@ -1411,27 +1575,41 @@ class AutoClickerApp:
                     target_hwnd = fg
                     if logged_wait:
                         self.root.after(
-                            0, lambda: self._log("Target window focused — resuming.")
+                            0,
+                            lambda: (
+                                self._set_state_pill("RUNNING", "#064e3b", "#34d399"),
+                                self._log("Target window focused — resuming."),
+                            ),
                         )
                     return True, target_hwnd
                 if not logged_wait:
                     logged_wait = True
                     self.root.after(
                         0,
-                        lambda: self._log("Waiting for target window focus..."),
+                        lambda: (
+                            self._set_state_pill("PAUSED (Unfocused)", "#451a03", "#fbbf24"),
+                            self._log("Waiting for target window focus..."),
+                        ),
                     )
             else:
                 if fg == target_hwnd and not is_window_minimized(target_hwnd):
                     if logged_wait:
                         self.root.after(
-                            0, lambda: self._log("Target window refocused — resuming.")
+                            0,
+                            lambda: (
+                                self._set_state_pill("RUNNING", "#064e3b", "#34d399"),
+                                self._log("Target window refocused — resuming."),
+                            ),
                         )
                     return True, target_hwnd
                 if not logged_wait:
                     logged_wait = True
                     self.root.after(
                         0,
-                        lambda: self._log("Paused — target window unfocused or minimized."),
+                        lambda: (
+                            self._set_state_pill("PAUSED (Unfocused)", "#451a03", "#fbbf24"),
+                            self._log("Paused — target window unfocused or minimized."),
+                        ),
                     )
 
             if self.stop_event.wait(0.25):
@@ -1524,8 +1702,10 @@ class AutoClickerApp:
                     break
 
                 if mode == "sequence":
-                    pt = points[idx % len(points)]
+                    step_idx = idx % len(points)
+                    pt = points[step_idx]
                     idx += 1
+                    self.root.after(0, lambda s=step_idx: self._highlight_active_step(s))
                     if pt.kind == "key":
                         k_lo = pt.hold_min_ms or 0
                         k_hi = pt.hold_max_ms or 0
@@ -1634,4 +1814,4 @@ if __name__ == "__main__":
     main()
 
 
-# 'if, if, if', right? If my i had balls, she would be my dad. So yeah, I mean, it's how it goes in coding. Sometimes it works out for you, sometimes it doesn't."
+# 'if, if, if', right? So yeah, I mean, it's how it goes in coding. Sometimes it works out for you, sometimes it doesn't."
