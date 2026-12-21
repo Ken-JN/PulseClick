@@ -18,6 +18,7 @@ from win32_input import (
     VK_F7,
     VK_F8,
     VK_F9,
+    VK_F10,
     VK_LBUTTON,
     VK_MBUTTON,
     VK_RBUTTON,
@@ -310,6 +311,7 @@ class AutoClickerApp:
         self.running = False
         self.recording_keys = False
         self.recording_clicks = False
+        self.recording_all = False
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.hotkey_stop_event = threading.Event()
@@ -339,7 +341,7 @@ class AutoClickerApp:
         self.cursor_var = tk.StringVar(value="Cursor: (0, 0)")
         self.state_pill_var = tk.StringVar(value="IDLE")
         self.status_var = tk.StringVar(
-            value="Ready  •  F7: Pos   F8: Keys   F9: Clicks   F6: Start/Stop"
+            value="Ready  •  F7: Pos   F8: Keys   F9: Clicks   F10: All   F6: Start/Stop"
         )
 
         self._configure_styles()
@@ -496,7 +498,7 @@ class AutoClickerApp:
         ).pack(side="left")
         tk.Label(
             top_left,
-            text="F7: Pos  •  F8: Keys  •  F9: Clicks",
+            text="F7: Pos  •  F8: Keys  •  F9: Clicks  •  F10: All",
             font=("Consolas", 8),
             bg=self.CARD,
             fg=self.MUTED,
@@ -506,19 +508,25 @@ class AutoClickerApp:
         rec_bar.pack(fill="x", pady=(0, 10))
 
         pos_btn = self._make_btn(rec_bar, "● Pos (3s)", self.record_with_countdown, self.ACCENT)
-        pos_btn.pack(side="left", padx=(0, 5))
+        pos_btn.pack(side="left", padx=(0, 4))
         _Tooltip(pos_btn, "Capture cursor position after a 3-second countdown (or press F7)")
+
+        self.rec_all_btn = self._make_btn(
+            rec_bar, "● All (F10)", self.toggle_all_recording, self.BTN_SEC
+        )
+        self.rec_all_btn.pack(side="left", padx=(0, 4))
+        _Tooltip(self.rec_all_btn, "Record all mouse clicks & keyboard actions together (F10)")
 
         self.rec_clicks_btn = self._make_btn(
             rec_bar, "● Clicks (F9)", self.toggle_click_recording, self.BTN_SEC
         )
-        self.rec_clicks_btn.pack(side="left", padx=(0, 5))
+        self.rec_clicks_btn.pack(side="left", padx=(0, 4))
         _Tooltip(self.rec_clicks_btn, "Record live mouse clicks & holds globally (F9)")
 
         self.rec_keys_btn = self._make_btn(
             rec_bar, "● Keys (F8)", self.toggle_key_recording, self.BTN_SEC
         )
-        self.rec_keys_btn.pack(side="left", padx=(0, 10))
+        self.rec_keys_btn.pack(side="left", padx=(0, 8))
         _Tooltip(self.rec_keys_btn, "Record live keyboard taps & holds globally (F8)")
 
         add_m_btn = self._make_btn(rec_bar, "+ Mouse", self.add_manual_point, self.BTN_SEC)
@@ -986,15 +994,18 @@ class AutoClickerApp:
         self.cursor_var.set(f"Cursor: ({x}, {y})")
         self.root.after(80, self._start_cursor_tracker)
 
-    def _is_point_in_rec_clicks_btn(self, x: int, y: int) -> bool:
-        try:
-            bx = self.rec_clicks_btn.winfo_rootx()
-            by = self.rec_clicks_btn.winfo_rooty()
-            bw = self.rec_clicks_btn.winfo_width()
-            bh = self.rec_clicks_btn.winfo_height()
-            return bx <= x <= bx + bw and by <= y <= by + bh
-        except Exception:
-            return False
+    def _is_point_in_stop_rec_btn(self, x: int, y: int) -> bool:
+        for btn in (self.rec_clicks_btn, self.rec_all_btn):
+            try:
+                bx = btn.winfo_rootx()
+                by = btn.winfo_rooty()
+                bw = btn.winfo_width()
+                bh = btn.winfo_height()
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _start_hotkey_listener(self) -> None:
         def poll() -> None:
@@ -1002,10 +1013,11 @@ class AutoClickerApp:
             prev_f7 = False
             prev_f8 = False
             prev_f9 = False
+            prev_f10 = False
             prev_esc = False
             down_times: dict[int, tuple[str, float]] = {}
             mouse_down_info: dict[str, tuple[int, int, float]] = {}
-            excluded = {VK_F6, VK_F7, VK_F8, VK_F9, VK_ESCAPE}
+            excluded = {VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_ESCAPE}
             mouse_btns = (
                 (VK_LBUTTON, "Left"),
                 (VK_RBUTTON, "Right"),
@@ -1017,6 +1029,7 @@ class AutoClickerApp:
                 f7 = is_key_down(VK_F7)
                 f8 = is_key_down(VK_F8)
                 f9 = is_key_down(VK_F9)
+                f10 = is_key_down(VK_F10)
                 esc = is_key_down(VK_ESCAPE)
 
                 if f6 and not prev_f6:
@@ -1027,15 +1040,20 @@ class AutoClickerApp:
                     self.root.after(0, self.toggle_key_recording)
                 if f9 and not prev_f9:
                     self.root.after(0, self.toggle_click_recording)
+                if f10 and not prev_f10:
+                    self.root.after(0, self.toggle_all_recording)
                 if esc and not prev_esc:
                     if self.running:
                         self.root.after(0, self.stop_clicking)
+                    elif self.recording_all:
+                        self.root.after(0, self.stop_all_recording)
                     elif self.recording_keys:
                         self.root.after(0, self.stop_key_recording)
                     elif self.recording_clicks:
                         self.root.after(0, self.stop_click_recording)
 
-                if self.recording_keys and not self.running:
+                rec_keys_active = (self.recording_keys or self.recording_all) and not self.running
+                if rec_keys_active:
                     now = time.monotonic()
                     pressed = poll_pressed_keys(excluded)
                     for vk, name in pressed.items():
@@ -1052,13 +1070,14 @@ class AutoClickerApp:
                 else:
                     down_times.clear()
 
-                if self.recording_clicks and not self.running:
+                rec_clicks_active = (self.recording_clicks or self.recording_all) and not self.running
+                if rec_clicks_active:
                     now = time.monotonic()
                     for vk, btn_name in mouse_btns:
                         down = is_key_down(vk)
                         if down and btn_name not in mouse_down_info:
                             mx, my = get_cursor_pos()
-                            if not self._is_point_in_rec_clicks_btn(mx, my):
+                            if not self._is_point_in_stop_rec_btn(mx, my):
                                 mouse_down_info[btn_name] = (mx, my, now)
                         elif not down and btn_name in mouse_down_info:
                             mx, my, t0 = mouse_down_info.pop(btn_name)
@@ -1072,10 +1091,43 @@ class AutoClickerApp:
                 else:
                     mouse_down_info.clear()
 
-                prev_f6, prev_f7, prev_f8, prev_f9, prev_esc = f6, f7, f8, f9, esc
-                time.sleep(0.02 if (self.recording_keys or self.recording_clicks) else 0.04)
+                prev_f6, prev_f7, prev_f8, prev_f9, prev_f10, prev_esc = (
+                    f6,
+                    f7,
+                    f8,
+                    f9,
+                    f10,
+                    esc,
+                )
+                any_rec = self.recording_keys or self.recording_clicks or self.recording_all
+                time.sleep(0.02 if any_rec else 0.04)
 
         threading.Thread(target=poll, daemon=True).start()
+
+    def toggle_all_recording(self) -> None:
+        if self.running:
+            return
+        if self.recording_all:
+            self.stop_all_recording()
+        else:
+            if self.recording_keys:
+                self.stop_key_recording()
+            if self.recording_clicks:
+                self.stop_click_recording()
+            self.recording_all = True
+            self.rec_all_btn.configure(text="■ Stop All (F10)", bg=self.DANGER)
+            self._set_state_pill("RECORDING ALL (F10)", "#7f1d1d", "#fca5a5")
+            self.status_var.set("Recording all clicks & keys... (hold >=250ms = hold). F10/ESC to stop")
+            self._log("Full recording (clicks + keys) started (press F10 or ESC to stop).")
+
+    def stop_all_recording(self) -> None:
+        if not self.recording_all:
+            return
+        self.recording_all = False
+        self.rec_all_btn.configure(text="● All (F10)", bg=self.BTN_SEC)
+        self._set_state_pill("IDLE", self.BTN_SEC, "#cbd5e1")
+        self.status_var.set(f"Full recording stopped ({len(self.points)} steps total)")
+        self._log("Full recording stopped.")
 
     def toggle_click_recording(self) -> None:
         if self.running:
@@ -1083,6 +1135,8 @@ class AutoClickerApp:
         if self.recording_clicks:
             self.stop_click_recording()
         else:
+            if self.recording_all:
+                self.stop_all_recording()
             if self.recording_keys:
                 self.stop_key_recording()
             self.recording_clicks = True
@@ -1122,6 +1176,8 @@ class AutoClickerApp:
         if self.recording_keys:
             self.stop_key_recording()
         else:
+            if self.recording_all:
+                self.stop_all_recording()
             if self.recording_clicks:
                 self.stop_click_recording()
             self.recording_keys = True
@@ -1285,25 +1341,65 @@ class AutoClickerApp:
             width=18,
         ).grid(row=0, column=1, padx=12, pady=(12, 4))
 
+        row_offset = 1
+        x_var = tk.StringVar(value=str(pt.x))
+        y_var = tk.StringVar(value=str(pt.y))
+        if pt.kind == "mouse":
+            tk.Label(dlg, text="Position (X, Y):", bg=self.CARD, fg=self.FG).grid(
+                row=1, column=0, sticky="w", padx=12, pady=4
+            )
+            pos_frame = tk.Frame(dlg, bg=self.CARD)
+            pos_frame.grid(row=1, column=1, sticky="w", padx=12, pady=4)
+            tk.Entry(
+                pos_frame, textvariable=x_var, width=6, bg=self.BG, fg=self.FG, insertbackground=self.FG
+            ).pack(side="left")
+            tk.Label(pos_frame, text=",", bg=self.CARD, fg=self.MUTED).pack(side="left", padx=3)
+            tk.Entry(
+                pos_frame, textvariable=y_var, width=6, bg=self.BG, fg=self.FG, insertbackground=self.FG
+            ).pack(side="left")
+
+            pick_btn = self._make_btn(pos_frame, "Pick 3s", None, self.BTN_SEC)
+            pick_btn.pack(side="left", padx=(6, 0))
+
+            def _pick_step(rem: int) -> None:
+                if not dlg.winfo_exists():
+                    return
+                if rem > 0:
+                    pick_btn.configure(text=f"{rem}s...", state="disabled")
+                    dlg.after(1000, lambda: _pick_step(rem - 1))
+                else:
+                    nx, ny = get_cursor_pos()
+                    x_var.set(str(nx))
+                    y_var.set(str(ny))
+                    pick_btn.configure(text="Pick 3s", state="normal")
+
+            pick_btn.configure(command=lambda: _pick_step(3))
+            row_offset = 2
+
         hold_prompt = "Hold (ms, 0=tap):" if pt.kind == "key" else "Hold (ms, blank=Global):"
         tk.Label(dlg, text=hold_prompt, bg=self.CARD, fg=self.FG).grid(
-            row=1, column=0, sticky="w", padx=12, pady=4
+            row=row_offset, column=0, sticky="w", padx=12, pady=4
         )
         hold_var = tk.StringVar(value=current_hold)
         tk.Entry(dlg, textvariable=hold_var, width=21, bg=self.BG, fg=self.FG, insertbackground=self.FG).grid(
-            row=1, column=1, padx=12, pady=4
+            row=row_offset, column=1, padx=12, pady=4
         )
 
         tk.Label(dlg, text="Delay (ms, blank=Global):", bg=self.CARD, fg=self.FG).grid(
-            row=2, column=0, sticky="w", padx=12, pady=4
+            row=row_offset + 1, column=0, sticky="w", padx=12, pady=4
         )
         delay_var = tk.StringVar(value=current_delay)
         tk.Entry(dlg, textvariable=delay_var, width=21, bg=self.BG, fg=self.FG, insertbackground=self.FG).grid(
-            row=2, column=1, padx=12, pady=4
+            row=row_offset + 1, column=1, padx=12, pady=4
         )
 
         def on_save() -> None:
             try:
+                if pt.kind == "mouse":
+                    new_x = int(x_var.get().strip())
+                    new_y = int(y_var.get().strip())
+                else:
+                    new_x, new_y = pt.x, pt.y
                 d_lo, d_hi = parse_delay_spec(delay_var.get())
                 raw_hold = hold_var.get().strip()
                 if pt.kind == "mouse" and not raw_hold:
@@ -1319,6 +1415,8 @@ class AutoClickerApp:
                 messagebox.showerror("Invalid Input", str(exc), parent=dlg)
                 return
 
+            pt.x = new_x
+            pt.y = new_y
             pt.button = new_btn
             pt.min_ms = d_lo
             pt.max_ms = d_hi
@@ -1328,7 +1426,7 @@ class AutoClickerApp:
             dlg.destroy()
 
         btn_frame = tk.Frame(dlg, bg=self.CARD)
-        btn_frame.grid(row=3, column=0, columnspan=2, pady=12)
+        btn_frame.grid(row=row_offset + 2, column=0, columnspan=2, pady=12)
         self._make_btn(btn_frame, "Save", on_save, self.ACCENT).pack(side="left", padx=6)
         self._make_btn(btn_frame, "Cancel", dlg.destroy, "#52525b").pack(side="left", padx=6)
 
@@ -1494,6 +1592,8 @@ class AutoClickerApp:
             )
             return
 
+        if self.recording_all:
+            self.stop_all_recording()
         if self.recording_keys:
             self.stop_key_recording()
         if self.recording_clicks:

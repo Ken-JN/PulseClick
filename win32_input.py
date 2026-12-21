@@ -21,6 +21,7 @@ VK_F6 = 0x75
 VK_F7 = 0x76
 VK_F8 = 0x77
 VK_F9 = 0x78
+VK_F10 = 0x79
 
 # SendInput constants
 INPUT_MOUSE = 0
